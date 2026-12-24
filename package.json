@@ -1,0 +1,85 @@
+{
+  "name": "claude-turn-review",
+  "displayName": "Claude Turn Review",
+  "description": "Let Claude Code run freely, then keep, undo and redo its changes one by one. No commits needed.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "MIT",
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Other"],
+  "main": "./src/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "scripts": {
+    "test": "node --test test/engine.test.js",
+    "test:vscode": "sh test/vscode/run.sh",
+    "package": "npx --yes @vscode/vsce package --allow-missing-repository --skip-license"
+  },
+  "contributes": {
+    "configurationDefaults": {
+      "diffEditor.codeLens": true,
+      "diffEditor.renderSideBySide": false
+    },
+    "configuration": {
+      "title": "Claude Turn Review",
+      "properties": {
+        "claudeReview.openWhenDone": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the first changed file when Claude finishes a turn."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [{ "id": "claudeReview", "title": "Claude Review", "icon": "media/icon.svg" }]
+    },
+    "views": {
+      "claudeReview": [
+        { "id": "claudeReview.files", "name": "Changes to Review" },
+        { "id": "claudeReview.turns", "name": "Turns" }
+      ]
+    },
+    "viewsWelcome": [
+      { "view": "claudeReview.files", "contents": "Connect to Claude Code to review its changes here.\n[Connect](command:claudeReview.connect)", "when": "!claudeReview.connected" },
+      { "view": "claudeReview.files", "contents": "Nothing to review. Changes appear here when Claude edits files.", "when": "claudeReview.connected" }
+    ],
+    "commands": [
+      { "command": "claudeReview.connect", "title": "Connect to Claude Code", "category": "Claude Review" },
+      { "command": "claudeReview.disconnect", "title": "Disconnect from Claude Code", "category": "Claude Review" },
+      { "command": "claudeReview.review", "title": "Review Changes", "category": "Claude Review" },
+      { "command": "claudeReview.open", "title": "Open Diff" },
+      { "command": "claudeReview.keepHunk", "title": "Keep Change at Cursor", "category": "Claude Review" },
+      { "command": "claudeReview.undoHunk", "title": "Undo Change at Cursor", "category": "Claude Review" },
+      { "command": "claudeReview.keepFile", "title": "Keep File", "category": "Claude Review", "icon": "$(check)" },
+      { "command": "claudeReview.undoFile", "title": "Undo File", "category": "Claude Review", "icon": "$(discard)" },
+      { "command": "claudeReview.keepAll", "title": "Keep All", "category": "Claude Review", "icon": "$(check-all)" },
+      { "command": "claudeReview.undoAll", "title": "Undo All", "category": "Claude Review", "icon": "$(clear-all)" },
+      { "command": "claudeReview.undo", "title": "Undo Last Review Action", "category": "Claude Review", "icon": "$(arrow-left)" },
+      { "command": "claudeReview.redo", "title": "Redo Review Action", "category": "Claude Review", "icon": "$(arrow-right)" },
+      { "command": "claudeReview.undoTurn", "title": "Undo This Turn", "icon": "$(discard)" }
+    ],
+    "keybindings": [
+      { "command": "claudeReview.keepHunk", "key": "ctrl+alt+y", "mac": "cmd+alt+y", "when": "editorTextFocus && claudeReview.pending" },
+      { "command": "claudeReview.undoHunk", "key": "ctrl+alt+n", "mac": "cmd+alt+n", "when": "editorTextFocus && claudeReview.pending" },
+      { "command": "claudeReview.undo", "key": "ctrl+alt+z", "mac": "cmd+alt+z", "when": "claudeReview.canUndo" },
+      { "command": "claudeReview.redo", "key": "ctrl+alt+shift+z", "mac": "cmd+alt+shift+z", "when": "claudeReview.canRedo" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "claudeReview.undo", "when": "view == claudeReview.files && claudeReview.canUndo", "group": "navigation@1" },
+        { "command": "claudeReview.redo", "when": "view == claudeReview.files && claudeReview.canRedo", "group": "navigation@2" },
+        { "command": "claudeReview.keepAll", "when": "view == claudeReview.files && claudeReview.pending", "group": "navigation@3" },
+        { "command": "claudeReview.undoAll", "when": "view == claudeReview.files && claudeReview.pending", "group": "navigation@4" }
+      ],
+      "view/item/context": [
+        { "command": "claudeReview.keepFile", "when": "viewItem == reviewFile", "group": "inline@1" },
+        { "command": "claudeReview.undoFile", "when": "viewItem == reviewFile", "group": "inline@2" },
+        { "command": "claudeReview.undoTurn", "when": "viewItem == reviewTurn", "group": "inline@1" }
+      ],
+      "commandPalette": [
+        { "command": "claudeReview.open", "when": "false" },
+        { "command": "claudeReview.undoTurn", "when": "false" }
+      ]
+    }
+  }
+}
