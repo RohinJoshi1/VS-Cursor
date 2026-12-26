@@ -92,7 +92,16 @@ class Engine {
   // ---- content ----
   async liveTree() {
     const { stdout } = await run('/bin/sh', [SCRIPT, 'tree', this.root], { env: cleanEnv() });
-    return stdout.toString().trim();
+    return (this.live = stdout.toString().trim());
+  }
+
+  // One file straight from disk, without snapshotting the whole project.
+  async diskEntry(file) {
+    const target = this.safePath(file);
+    let stat;
+    try { stat = fs.lstatSync(target); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+    if (!stat.isFile()) return null;
+    return { mode: stat.mode & 0o100 ? '100755' : '100644', sha: await this.write(fs.readFileSync(target)) };
   }
 
   async read(entry) {
@@ -220,11 +229,12 @@ class Engine {
   }
 
   // ---- public API ----
-  status() {
+  // With `fast`, reuses the last snapshot plus our own writes instead of scanning the project again.
+  status({ fast = false } = {}) {
     return this.exclusive(async () => {
       const s = this.state;
-      if (!s.base) return { ready: false, files: [], turns: [], running: false, canUndo: null, canRedo: null };
-      const live = await this.liveTree();
+      if (!s.base) return { ready: false, files: [], turns: [], running: false, canUndo: null, canRedo: null, undoId: null };
+      const live = (fast && this.live) || await this.liveTree();
       const label = (list) => (list.length ? list[list.length - 1].label : null);
       return {
         ready: true,
@@ -234,6 +244,7 @@ class Engine {
         running: Object.keys(s.running).length > 0,
         canUndo: label(s.undo),
         canRedo: label(s.redo),
+        undoId: s.undo.length ? s.undo[s.undo.length - 1].id : null,
       };
     });
   }
@@ -270,7 +281,8 @@ class Engine {
 
   resolveHunk(action, file, a, b, hunk) {
     return this.exclusive(async () => {
-      const live = await this.entry(await this.liveTree(), file);
+      if (!this.live) await this.liveTree();
+      const live = await this.diskEntry(file);
       const base = await this.entry(this.state.base, file);
       if (!same(a, base) || !same(b, live)) throw new Error('This file changed since it was shown. Check it and try again.');
       // latin1 maps bytes one to one, so untouched bytes survive in any encoding.
@@ -284,7 +296,7 @@ class Engine {
       else bLines.splice(hunk.bStart, hunk.bCount, ...oldPart);
       const from = keep ? base : live;
       const sha = await this.write(Buffer.from((keep ? aLines : bLines).join(''), 'latin1'));
-      const label = `${keep ? 'Keep' : 'Undo'} change in ${path.basename(file)}`;
+      const label = `${keep ? 'Accept' : 'Reject'} change in ${path.basename(file)}`;
       await this.commit(label, [{ path: file, side: keep ? 'base' : 'live', before: from, after: { mode: from.mode, sha } }]);
     });
   }
@@ -293,12 +305,13 @@ class Engine {
     return this.exclusive(async () => {
       const all = await this.diffTrees(this.state.base, await this.liveTree());
       const chosen = files ? all.filter((f) => files.includes(f.path)) : all;
-      if (!chosen.length) return;
+      if (!chosen.length) return null;
       const keep = action === 'keep';
       const what = chosen.length === 1 ? path.basename(chosen[0].path) : `${chosen.length} files`;
-      await this.commit(`${keep ? 'Keep' : 'Undo'} ${what}`, chosen.map((f) => (keep
+      await this.commit(`${keep ? 'Accept' : 'Reject'} ${what}`, chosen.map((f) => (keep
         ? { path: f.path, side: 'base', before: f.a, after: f.b }
         : { path: f.path, side: 'live', before: f.b, after: f.a })));
+      return { count: chosen.length, id: this.state.undo[this.state.undo.length - 1].id };
     });
   }
 
@@ -342,14 +355,14 @@ class Engine {
     }
     await this.apply(changes);
     s[fromName].pop();
-    s[toName].push({ label: entry.label, changes });
+    s[toName].push({ id: entry.id, label: entry.label, changes });
     this.save();
     return entry.label;
   }
 
   async commit(label, changes) {
     await this.apply(changes);
-    this.state.undo.push({ label, changes });
+    this.state.undo.push({ id: crypto.randomUUID(), label, changes });
     this.state.undo = this.state.undo.slice(-200);
     this.state.redo = [];
     this.save();
@@ -376,6 +389,7 @@ class Engine {
         fs.chmodSync(w.target, w.after.mode === '100755' ? mode | 0o111 : mode & ~0o111);
       }
     }
+    if (this.live) this.live = await this.patchTree(this.live, updates(live));
     s.base = base;
     s.known = known;
   }

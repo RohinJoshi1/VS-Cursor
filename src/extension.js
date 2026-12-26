@@ -11,7 +11,13 @@ class Review {
   constructor(context) {
     this.files = new Map();
     this.info = { files: [], turns: [], running: false };
-    this.changed = new vscode.EventEmitter();
+    this.context = {};
+    this.served = new Map(); // "before" side of each open diff -> the version it shows
+    this.dirty = new WeakMap();
+    this.acting = Promise.resolve();
+    this.busy = 0;
+    this.changed = new vscode.EventEmitter(); // change buttons in the editor
+    this.treeChanged = new vscode.EventEmitter();
     this.contentChanged = new vscode.EventEmitter();
     this.folder = vscode.workspace.workspaceFolders[0].uri.fsPath;
     this.setRoot();
@@ -26,22 +32,34 @@ class Review {
     });
     this.bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
     this.bar.command = 'claudeReview.review';
+    this.acceptBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49.9);
+    this.acceptBar.text = '$(check-all) Accept All';
+    this.acceptBar.tooltip = "Accept all of Claude's changes";
+    this.acceptBar.command = 'claudeReview.keepAll';
+    this.rejectBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49.8);
+    this.rejectBar.text = '$(close-all) Reject All';
+    this.rejectBar.tooltip = "Reject all of Claude's changes (you can undo this)";
+    this.rejectBar.command = 'claudeReview.undoAll';
 
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(this.engine.root), '**/*'));
-    const touched = (uri) => { if (!uri.fsPath.includes(`${path.sep}.git${path.sep}`)) this.schedule(); };
+    // Our own writes are already on screen, so they only need a late double check.
+    const touched = (uri) => { if (!/[\\/](\.git|node_modules|\.venv|venv|__pycache__)[\\/]/.test(uri.fsPath)) this.schedule(this.busy || Date.now() - this.actedAt < 1000 ? 1000 : 300); };
     const poll = setInterval(() => this.checkEvents(), 700);
     context.subscriptions.push(
-      this.added, this.removed, this.bar, watcher, { dispose: () => { clearInterval(poll); clearTimeout(this.timer); } },
+      this.added, this.removed, this.bar, this.acceptBar, this.rejectBar, this.changed, this.treeChanged, this.contentChanged, watcher, { dispose: () => { clearInterval(poll); clearTimeout(this.timer); } },
       watcher.onDidChange(touched), watcher.onDidCreate(touched), watcher.onDidDelete(touched),
       vscode.workspace.onDidSaveTextDocument((d) => this.saved(d)),
-      vscode.workspace.onDidChangeTextDocument((e) => { if (this.fileOf(e.document.uri)) { this.changed.fire(); this.decorate(); } }),
+      vscode.workspace.onDidChangeTextDocument((e) => this.edited(e.document)),
       vscode.window.onDidChangeVisibleTextEditors(() => this.decorate()),
-      vscode.window.tabGroups.onDidChangeTabs(() => this.decorate()),
+      vscode.window.onDidChangeActiveTextEditor(() => this.updateActive()),
+      vscode.window.tabGroups.onDidChangeTabs(() => { this.decorate(); this.updateActive(); }),
+      vscode.workspace.onDidCloseTextDocument((d) => { if (d.uri.scheme === SCHEME) this.served.delete(d.uri.toString()); }),
       vscode.workspace.registerTextDocumentContentProvider(SCHEME, {
         onDidChange: this.contentChanged.event,
         provideTextDocumentContent: async (uri) => {
-          const sha = uri.query;
-          return sha ? (await this.engine.read({ sha })).toString('utf8') : '';
+          const entry = await this.before(uri);
+          this.served.set(uri.toString(), entry ? entry.sha : '');
+          return (await this.engine.read(entry)).toString('utf8');
         },
       }),
       vscode.languages.registerCodeLensProvider({ scheme: 'file' }, {
@@ -80,42 +98,104 @@ class Review {
   }
 
   // Runs one refresh at a time; calls made meanwhile share a single follow-up.
-  refresh() {
-    if (this.refreshing) return (this.next = this.next || this.refreshing.catch(() => {}).then(() => { this.next = null; return this.refresh(); }));
-    this.refreshing = this.doRefresh().finally(() => { this.refreshing = null; });
+  // `fast` follows our own action: everything it changed is already known.
+  refresh(fast = false) {
+    if (this.refreshing) {
+      this.nextFast = this.next ? this.nextFast && fast : fast;
+      return (this.next = this.next || this.refreshing.catch(() => {}).then(() => { this.next = null; return this.refresh(this.nextFast); }));
+    }
+    this.refreshing = this.doRefresh(fast).finally(() => { this.refreshing = null; });
     return this.refreshing;
   }
 
-  async doRefresh() {
+  async doRefresh(fast) {
     const wasRunning = this.info.running;
     // Before the first prompt there is nothing to compare, so don't snapshot.
-    const info = this.sizeOfEvents() ? await this.engine.status() : { files: [], turns: [], running: false };
+    const info = this.sizeOfEvents() ? await this.engine.status({ fast }) : { files: [], turns: [], running: false };
     const files = new Map();
+    const todo = [];
     for (const f of info.files) {
       const old = this.files.get(f.path);
-      const fresh = old && JSON.stringify([old.a, old.b]) === JSON.stringify([f.a, f.b]);
-      files.set(f.path, { ...f, hunks: fresh ? old.hunks : await this.engine.hunks(f.a, f.b) });
+      if (old && JSON.stringify([old.a, old.b]) === JSON.stringify([f.a, f.b])) { files.set(f.path, old); continue; }
+      // `from` lets a click made on the previous version still find its change.
+      const made = { ...f, from: fast ? old : undefined };
+      files.set(f.path, made);
+      todo.push(made);
+    }
+    for (let i = 0; i < todo.length; i += 8) {
+      await Promise.all(todo.slice(i, i + 8).map(async (f) => { f.hunks = await this.engine.hunks(f.a, f.b); }));
     }
     this.info = info;
     this.files = files;
     const n = files.size;
-    const set = (k, v) => vscode.commands.executeCommand('setContext', `claudeReview.${k}`, v);
-    set('connected', hooks.installed());
-    set('pending', n > 0);
-    set('canUndo', !!info.canUndo);
-    set('canRedo', !!info.canRedo);
-    this.view.badge = n ? { value: n, tooltip: `${n} files to review` } : undefined;
+    this.setContext('connected', hooks.installed());
+    this.setContext('pending', n > 0);
+    this.setContext('canUndo', !!info.canUndo);
+    this.setContext('canRedo', !!info.canRedo);
     this.bar.text = info.running ? `$(sync~spin) Claude working${n ? ` · ${n} changed` : ''}` : `$(diff) Review ${n} file${n === 1 ? '' : 's'}`;
+    this.bar.tooltip = undefined;
     if (n || info.running) this.bar.show(); else this.bar.hide();
-    this.changed.fire();
+    for (const item of [this.acceptBar, this.rejectBar]) if (n) item.show(); else item.hide();
+    // Redraw only when something is different, so the panel and buttons don't flicker.
+    const shown = JSON.stringify([info.files, info.turns]);
+    if (shown !== this.shown) {
+      this.shown = shown;
+      this.view.badge = n ? { value: n, tooltip: `${n} file${n === 1 ? '' : 's'} to review` } : undefined;
+      this.changed.fire();
+      this.treeChanged.fire();
+    }
+    await this.updateBefore();
     this.decorate();
-    if (wasRunning && !info.running && n && vscode.workspace.getConfiguration('claudeReview').get('openWhenDone')) await this.open([...files.keys()][0], true);
+    this.updateActive();
+    if (wasRunning && !info.running && n && vscode.workspace.getConfiguration('claudeReview').get('openWhenDone')) {
+      const active = this.activeReview();
+      if (!active || !files.has(active.file)) await this.open([...files.keys()][0], true);
+    }
+  }
+
+  setContext(key, value) {
+    if (this.context[key] === value) return;
+    this.context[key] = value;
+    vscode.commands.executeCommand('setContext', `claudeReview.${key}`, value);
+  }
+
+  // Shows Accept/Reject in the editor title only where there is something to review.
+  updateActive() {
+    const editor = vscode.window.activeTextEditor;
+    const active = this.activeReview();
+    this.setContext('activeFile', !!(active ? this.files.has(active.file) : editor && this.fileOf(editor.document.uri)));
+  }
+
+  // The approved version of a file, shown on the "before" side of a diff.
+  async before(uri) {
+    if (uri.query === 'empty' || !this.info.base) return null;
+    const file = uri.path.slice(1);
+    const f = this.files.get(file);
+    return f ? f.a : this.engine.entry(this.info.base, file);
+  }
+
+  // Updates open diffs in place when the approved version moves on.
+  async updateBefore() {
+    if (this.info.base === this.servedBase) return;
+    this.servedBase = this.info.base;
+    for (const [key, sha] of [...this.served]) {
+      const uri = vscode.Uri.parse(key);
+      const entry = await this.before(uri);
+      if ((entry ? entry.sha : '') !== sha) this.contentChanged.fire(uri);
+    }
+  }
+
+  edited(doc) {
+    // During our own action the change list is about to be replaced anyway.
+    if (this.busy || !this.fileOf(doc.uri)) return;
+    if (!!this.dirty.get(doc) !== doc.isDirty) { this.dirty.set(doc, doc.isDirty); this.changed.fire(); }
+    this.decorate();
   }
 
   async saved(doc) {
     const file = this.relative(doc.uri);
     if (!file || !this.sizeOfEvents()) return;
-    try { await this.engine.userSaved(file); await this.refresh(); } catch (e) { this.fail(e, true); }
+    try { await this.engine.userSaved(file); await this.refresh(); this.changed.fire(); } catch (e) { this.fail(e, true); }
   }
 
   fail(e, quiet) {
@@ -145,10 +225,12 @@ class Review {
     if (!f) return [];
     const lens = (line, title, command, ...args) => new vscode.CodeLens(new vscode.Range(line, 0, line, 0), { title, command, arguments: args });
     if (doc.isDirty) return [lens(0, 'Save to continue reviewing', 'workbench.action.files.save')];
-    const top = [lens(0, '$(check-all) Keep file', 'claudeReview.keepFile', f.path), lens(0, '$(discard) Undo file', 'claudeReview.undoFile', f.path)];
+    const top = [lens(0, '$(check) Accept file', 'claudeReview.keepFile', f.path), lens(0, '$(discard) Reject file', 'claudeReview.undoFile', f.path)];
+    const n = this.files.size;
+    if (n > 1) top.push(lens(0, `$(check-all) Accept all ${n} files`, 'claudeReview.keepAll'), lens(0, `$(close-all) Reject all ${n} files`, 'claudeReview.undoAll'));
     for (const h of f.hunks || []) {
       const line = Math.min(h.bStart, doc.lineCount - 1);
-      top.push(lens(line, '$(check) Keep', 'claudeReview.keepHunk', f, h), lens(line, '$(discard) Undo', 'claudeReview.undoHunk', f, h));
+      top.push(lens(line, '$(check) Accept', 'claudeReview.keepHunk', f, h), lens(line, '$(discard) Reject', 'claudeReview.undoHunk', f, h));
     }
     return top;
   }
@@ -179,74 +261,155 @@ class Review {
   async open(file, preserveFocus = false) {
     const f = this.files.get(file);
     if (!f) return;
-    const side = (entry) => vscode.Uri.from({ scheme: SCHEME, path: '/' + file, query: entry ? entry.sha : '' });
-    await vscode.commands.executeCommand('vscode.diff', side(f.a), f.b ? this.uri(file) : side(null), `${path.basename(file)} (Claude)`, { preserveFocus, preview: true });
+    // The address stays the same as you review, so the diff updates in place instead of reopening.
+    const side = (query) => vscode.Uri.from({ scheme: SCHEME, path: '/' + file, query });
+    const first = f.hunks && f.hunks[0];
+    const selection = first ? new vscode.Range(first.bStart, 0, first.bStart, 0) : undefined;
+    await vscode.commands.executeCommand('vscode.diff', side(''), f.b ? this.uri(file) : side('empty'), `${path.basename(file)} (Claude)`, { preserveFocus, preview: true, selection });
   }
 
   // ---- actions ----
-  async act(fn, files) {
-    try {
-      const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === 'file');
-      const blocked = dirty.map((d) => this.relative(d.uri)).filter((p) => p && (!files || files.includes(p)));
-      if (blocked.length) throw new Error(`Save ${blocked.join(', ')} first, so your unsaved edits aren't lost.`);
-      const active = this.activeReview();
-      const result = await fn();
-      await this.refresh();
-      await this.follow(active);
-      return result;
-    } catch (e) {
-      this.fail(e);
-      await this.refresh().catch((err) => this.fail(err, true));
-    }
+  // Runs actions in the order they were clicked. `plan` picks the target once earlier actions are done:
+  // it returns { run, files }, where unsaved edits in `files` block the action, or nothing to do nothing.
+  act(plan) {
+    this.busy++;
+    const result = this.acting.then(async () => {
+      try {
+        const job = plan();
+        if (!job) return undefined;
+        const dirty = vscode.workspace.textDocuments.filter((d) => d.isDirty && d.uri.scheme === 'file');
+        const blocked = dirty.map((d) => this.relative(d.uri)).filter((p) => p && (!job.files || job.files.includes(p)));
+        if (blocked.length) throw new Error(`Save ${blocked.join(', ')} first, so your unsaved edits aren't lost.`);
+        const active = this.activeReview();
+        const order = [...this.files.keys()];
+        this.actedAt = Date.now();
+        const value = await job.run();
+        this.actedAt = Date.now();
+        await this.settle();
+        await this.refresh(true);
+        await this.follow(active, order);
+        if (job.then) job.then(value);
+        return value;
+      } catch (e) {
+        this.fail(e);
+        await this.refresh().catch((err) => this.fail(err, true));
+        return undefined;
+      }
+    }).finally(() => { this.busy--; });
+    this.acting = result;
+    return result;
+  }
+
+  // Waits until open editors have picked up what we wrote to disk, so buttons never sit on old lines.
+  async settle() {
+    const stale = () => vscode.workspace.textDocuments.some((d) => {
+      if (d.isDirty || !this.fileOf(d.uri)) return false;
+      const plain = (text) => text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+      try { return plain(fs.readFileSync(d.uri.fsPath, 'utf8')) !== plain(d.getText()); } catch { return false; }
+    });
+    for (const start = Date.now(); Date.now() - start < 400 && stale();) await new Promise((r) => setTimeout(r, 15));
   }
 
   activeReview() {
     const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
     const input = tab && tab.input;
-    return input instanceof vscode.TabInputTextDiff && input.original.scheme === SCHEME ? { tab, file: input.original.path.slice(1), sha: input.original.query } : null;
+    return input instanceof vscode.TabInputTextDiff && input.original.scheme === SCHEME ? { tab, file: input.original.path.slice(1) } : null;
   }
 
-  // After an action in a diff: show its new "before" side, or move on to the next file.
-  async follow(active) {
-    if (!active) return;
-    const f = this.files.get(active.file);
-    if (f && (f.a ? f.a.sha : '') === active.sha) return;
-    const next = f ? active.file : [...this.files.keys()][0];
-    const viewed = vscode.window.activeTextEditor && vscode.window.activeTextEditor.selection;
-    if (next) await this.open(next);
-    if (f && viewed && vscode.window.activeTextEditor) {
-      vscode.window.activeTextEditor.selection = viewed;
-      vscode.window.activeTextEditor.revealRange(viewed, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  // When the file on screen is done, move on to the next one and close finished diffs.
+  async follow(active, order) {
+    if (active && !this.files.has(active.file)) {
+      const at = order.indexOf(active.file);
+      const next = [...order.slice(at + 1), ...order.slice(0, at + 1)].find((p) => this.files.has(p));
+      if (next) await this.open(next);
     }
-    const old = vscode.window.tabGroups.all.flatMap((g) => g.tabs).find((t) => t.input instanceof vscode.TabInputTextDiff
-      && t.input.original.scheme === SCHEME && t.input.original.path === '/' + active.file && t.input.original.query === active.sha);
-    if (old && !old.isDirty) await vscode.window.tabGroups.close(old, true);
+    const done = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputTextDiff
+      && t.input.original.scheme === SCHEME && !t.isDirty && !this.files.has(t.input.original.path.slice(1)));
+    if (done.length) await vscode.window.tabGroups.close(done, true);
   }
 
-  hunk(action, f, h) {
-    if (!f) {
-      const editor = vscode.window.activeTextEditor;
-      f = editor && this.fileOf(editor.document.uri);
-      if (!f) return undefined;
-      if (!f.hunks) return this.file(action, f.path);
-      const line = editor.selection.active.line;
-      h = f.hunks.find((x) => line <= x.bStart + Math.max(x.bCount - 1, 0)) || f.hunks[f.hunks.length - 1];
+  // Finds a clicked change in the current version of its file, after earlier actions moved it.
+  // Returns undefined if one of those actions already dealt with it.
+  current(f, h) {
+    const steps = [];
+    let now = this.files.get(f.path);
+    for (; now && now !== f; now = now.from) steps.unshift(now);
+    if (!now) return this.files.has(f.path) ? { f, h } : undefined; // changed by someone else: the engine will say so
+    for (const step of steps) {
+      const sameA = step.a && f.a && step.a.sha === f.a.sha;
+      h = (step.hunks || []).find((x) => x.aCount === h.aCount && x.bCount === h.bCount && (sameA ? x.aStart === h.aStart : x.bStart === h.bStart));
+      if (!h) return undefined;
+      f = step;
     }
-    return this.act(() => this.engine.resolveHunk(action, f.path, f.a, f.b, h), [f.path]);
+    return { f, h };
+  }
+
+  hunk(action, clicked, change) {
+    return this.act(() => {
+      let f = clicked;
+      let h = change;
+      if (f) {
+        const found = this.current(f, h);
+        if (!found) return null;
+        ({ f, h } = found);
+      } else {
+        const editor = vscode.window.activeTextEditor;
+        f = editor && this.fileOf(editor.document.uri);
+        if (!f) return null;
+        if (!f.hunks) return this.filePlan(action, f.path);
+        const line = editor.selection.active.line;
+        h = f.hunks.find((x) => line <= x.bStart + Math.max(x.bCount - 1, 0)) || f.hunks[f.hunks.length - 1];
+      }
+      return { files: [f.path], run: () => this.engine.resolveHunk(action, f.path, f.a, f.b, h), then: () => this.advance(f.path, h.bStart) };
+    });
+  }
+
+  // Puts the cursor on the next change, so the shortcuts can be pressed repeatedly.
+  advance(file, line) {
+    const f = this.files.get(file);
+    const editor = vscode.window.activeTextEditor;
+    if (!f || !f.hunks || !editor || this.fileOf(editor.document.uri) !== f) return;
+    const next = f.hunks.find((x) => x.bStart >= line) || f.hunks[0];
+    const at = new vscode.Position(Math.min(next.bStart, editor.document.lineCount - 1), 0);
+    editor.selection = new vscode.Selection(at, at);
+    editor.revealRange(new vscode.Range(at, at), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  }
+
+  filePlan(action, file) {
+    return { files: [file], run: () => this.engine.resolveFiles(action, [file]) };
   }
 
   file(action, target) {
-    let file = typeof target === 'string' ? target : target && target.file;
-    if (!file) {
-      const active = this.activeReview();
-      const editor = vscode.window.activeTextEditor;
-      file = active ? active.file : editor && (this.fileOf(editor.document.uri) || {}).path;
-    }
-    return file ? this.act(() => this.engine.resolveFiles(action, [file]), [file]) : undefined;
+    return this.act(() => {
+      let file = typeof target === 'string' ? target : target && target.file;
+      if (!file) {
+        const active = this.activeReview();
+        const editor = vscode.window.activeTextEditor;
+        file = active ? active.file : editor && (this.fileOf(editor.document.uri) || {}).path;
+      }
+      return file ? this.filePlan(action, file) : null;
+    });
+  }
+
+  // Accept or reject everything. No confirmation, because one click brings it all back.
+  all(action) {
+    return this.act(() => ({
+      files: [...this.files.keys()],
+      run: () => this.engine.resolveFiles(action),
+      then: (done) => { if (done) this.offerUndo(action, done); },
+    }));
+  }
+
+  async offerUndo(action, { count, id }) {
+    const text = `${action === 'keep' ? 'Accepted' : 'Rejected'} all changes in ${count} file${count === 1 ? '' : 's'}.`;
+    if (await vscode.window.showInformationMessage(text, 'Undo') !== 'Undo') return;
+    if (this.info.undoId !== id) { vscode.window.showInformationMessage('You have reviewed more since then. Use the undo arrow in the Claude Review panel to step back.'); return; }
+    await this.history('undo');
+    if (this.files.size && !this.activeReview()) await this.open([...this.files.keys()][0]);
   }
 
   async history(which) {
-    const label = await this.act(() => this.engine[which]());
+    const label = await this.act(() => ({ run: () => this.engine[which]() }));
     if (label) vscode.window.setStatusBarMessage(`${which === 'undo' ? 'Undid' : 'Redid'}: ${label}`, 3000);
   }
 
@@ -265,7 +428,7 @@ class Review {
 
   registerViews(context) {
     const tree = (id, children, item) => vscode.window.createTreeView(id, {
-      treeDataProvider: { onDidChangeTreeData: this.changed.event, getChildren: (x) => (x ? [] : children()), getTreeItem: item },
+      treeDataProvider: { onDidChangeTreeData: this.treeChanged.event, getChildren: (x) => (x ? [] : children()), getTreeItem: item },
     });
     this.view = tree('claudeReview.files', () => [...this.files.values()].map((f) => ({ file: f.path })), ({ file }) => {
       const f = this.files.get(file) || {};
@@ -273,6 +436,7 @@ class Review {
       const kind = !f.a ? 'new' : !f.b ? 'deleted' : f.hunks ? `${f.hunks.length} change${f.hunks.length === 1 ? '' : 's'}` : 'changed';
       const dir = path.dirname(file);
       item.description = dir === '.' ? kind : `${kind} · ${dir}`;
+      item.id = file;
       item.contextValue = 'reviewFile';
       item.command = { command: 'claudeReview.open', title: 'Open', arguments: [file] };
       return item;
@@ -280,6 +444,7 @@ class Review {
     const turns = tree('claudeReview.turns', () => this.info.turns, (t) => {
       const item = new vscode.TreeItem(t.prompt.split('\n')[0] || 'Claude turn');
       item.description = t.end ? new Date(t.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'working';
+      item.id = t.id;
       item.tooltip = t.prompt;
       if (t.end) item.contextValue = 'reviewTurn';
       return item;
@@ -295,11 +460,11 @@ class Review {
       undoHunk: (f, h) => this.hunk('undo', f, h),
       keepFile: (x) => this.file('keep', x),
       undoFile: (x) => this.file('undo', x),
-      keepAll: () => this.act(() => this.engine.resolveFiles('keep')),
-      undoAll: () => this.act(() => this.engine.resolveFiles('undo')),
+      keepAll: () => this.all('keep'),
+      undoAll: () => this.all('undo'),
       undo: () => this.history('undo'),
       redo: () => this.history('redo'),
-      undoTurn: (t) => this.act(() => this.engine.undoTurn(t.id)),
+      undoTurn: (t) => this.act(() => ({ run: () => this.engine.undoTurn(t.id) })),
     };
     for (const [name, fn] of Object.entries(commands)) context.subscriptions.push(vscode.commands.registerCommand(`claudeReview.${name}`, fn));
     context.subscriptions.push(this.view, turns);

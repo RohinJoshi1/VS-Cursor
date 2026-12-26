@@ -1,8 +1,8 @@
 {
   "name": "claude-turn-review",
   "displayName": "Claude Turn Review",
-  "description": "Let Claude Code run freely, then keep, undo and redo its changes one by one. No commits needed.",
-  "version": "0.1.0",
+  "description": "Let Claude Code run freely, then accept or reject its changes one by one or all at once. No commits needed.",
+  "version": "0.2.0",
   "publisher": "local",
   "license": "MIT",
   "private": true,
@@ -48,12 +48,12 @@
       { "command": "claudeReview.disconnect", "title": "Disconnect from Claude Code", "category": "Claude Review" },
       { "command": "claudeReview.review", "title": "Review Changes", "category": "Claude Review" },
       { "command": "claudeReview.open", "title": "Open Diff" },
-      { "command": "claudeReview.keepHunk", "title": "Keep Change at Cursor", "category": "Claude Review" },
-      { "command": "claudeReview.undoHunk", "title": "Undo Change at Cursor", "category": "Claude Review" },
-      { "command": "claudeReview.keepFile", "title": "Keep File", "category": "Claude Review", "icon": "$(check)" },
-      { "command": "claudeReview.undoFile", "title": "Undo File", "category": "Claude Review", "icon": "$(discard)" },
-      { "command": "claudeReview.keepAll", "title": "Keep All", "category": "Claude Review", "icon": "$(check-all)" },
-      { "command": "claudeReview.undoAll", "title": "Undo All", "category": "Claude Review", "icon": "$(clear-all)" },
+      { "command": "claudeReview.keepHunk", "title": "Accept Change at Cursor", "category": "Claude Review" },
+      { "command": "claudeReview.undoHunk", "title": "Reject Change at Cursor", "category": "Claude Review" },
+      { "command": "claudeReview.keepFile", "title": "Accept File", "category": "Claude Review", "icon": "$(check)" },
+      { "command": "claudeReview.undoFile", "title": "Reject File", "category": "Claude Review", "icon": "$(discard)" },
+      { "command": "claudeReview.keepAll", "title": "Accept All", "category": "Claude Review", "icon": "$(check-all)" },
+      { "command": "claudeReview.undoAll", "title": "Reject All", "category": "Claude Review", "icon": "$(close-all)" },
       { "command": "claudeReview.undo", "title": "Undo Last Review Action", "category": "Claude Review", "icon": "$(arrow-left)" },
       { "command": "claudeReview.redo", "title": "Redo Review Action", "category": "Claude Review", "icon": "$(arrow-right)" },
       { "command": "claudeReview.undoTurn", "title": "Undo This Turn", "icon": "$(discard)" }
@@ -61,10 +61,16 @@
     "keybindings": [
       { "command": "claudeReview.keepHunk", "key": "ctrl+alt+y", "mac": "cmd+alt+y", "when": "editorTextFocus && claudeReview.pending" },
       { "command": "claudeReview.undoHunk", "key": "ctrl+alt+n", "mac": "cmd+alt+n", "when": "editorTextFocus && claudeReview.pending" },
+      { "command": "claudeReview.keepAll", "key": "ctrl+alt+shift+y", "mac": "cmd+alt+shift+y", "when": "claudeReview.pending" },
+      { "command": "claudeReview.undoAll", "key": "ctrl+alt+shift+n", "mac": "cmd+alt+shift+n", "when": "claudeReview.pending" },
       { "command": "claudeReview.undo", "key": "ctrl+alt+z", "mac": "cmd+alt+z", "when": "claudeReview.canUndo" },
       { "command": "claudeReview.redo", "key": "ctrl+alt+shift+z", "mac": "cmd+alt+shift+z", "when": "claudeReview.canRedo" }
     ],
     "menus": {
+      "editor/title": [
+        { "command": "claudeReview.keepAll", "when": "claudeReview.activeFile", "group": "navigation@1" },
+        { "command": "claudeReview.undoAll", "when": "claudeReview.activeFile", "group": "navigation@2" }
+      ],
       "view/title": [
         { "command": "claudeReview.undo", "when": "view == claudeReview.files && claudeReview.canUndo", "group": "navigation@1" },
         { "command": "claudeReview.redo", "when": "view == claudeReview.files && claudeReview.canRedo", "group": "navigation@2" },

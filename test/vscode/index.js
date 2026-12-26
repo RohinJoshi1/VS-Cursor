@@ -37,9 +37,10 @@ async function check(log) {
   assert.equal(vscode.workspace.getConfiguration('diffEditor').get('codeLens'), true);
   assert.equal(vscode.workspace.getConfiguration('diffEditor').get('renderSideBySide'), false);
   let l = await lenses();
-  assert.equal(l.length, 8);
+  assert.equal(l.length, 10);
+  assert.equal(l.filter((x) => /(keep|undo)All$/.test(x.command.command)).length, 2);
   assert.deepEqual([...new Set(l.map((x) => x.range.start.line))], [0, 2, 14, 26]);
-  log('ok  Keep/Undo shown on each change');
+  log('ok  Accept/Reject shown on each change');
   if (process.env.REVIEW_HOLD) await sleep(+process.env.REVIEW_HOLD);
 
   const undo = l.find((x) => x.range.start.line === 14 && x.command.command.endsWith('undoHunk'));
@@ -82,7 +83,48 @@ async function check(log) {
   await cmd('undoTurn', review.info.turns[0]);
   assert.equal(read(), text({ 10: '// my own edit' }));
   assert.equal(review.files.size, 0);
-  log('ok  undo all and undo turn');
+  log('ok  reject all and undo turn');
+
+  // Accept all, with both files on review, closes the diffs; undo brings the review back.
+  const again = { ...edited, 10: '// my own edit' };
+  hook('begin', 'Again');
+  await until('running again', () => review.info.running);
+  fs.writeFileSync(file, text(again));
+  fs.writeFileSync(path.join(root, 'new.js'), 'hello\n');
+  hook('end');
+  await until('diff opens again', () => { const a = review.activeReview(); return a && a.file === 'app.js'; });
+  const diffs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputTextDiff);
+  await cmd('keepAll');
+  assert.equal(review.files.size, 0);
+  assert.equal(diffs().length, 0);
+  assert.equal(read(), text(again));
+  await cmd('undo');
+  assert.equal(review.files.size, 2);
+  log('ok  accept all and undo it');
+
+  // Quick clicks: a double click counts once, and clicks on out-of-date buttons still hit their change.
+  await cmd('open', 'app.js');
+  await until('editor active', () => vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri.fsPath === uri.fsPath);
+  const tab = review.activeReview().tab;
+  const beforeDoc = () => vscode.workspace.textDocuments.find((d) => d.uri.scheme === 'claude-review' && d.uri.path === '/app.js' && !d.uri.query);
+  const f = review.files.get('app.js');
+  const start = Date.now();
+  await Promise.all([cmd('keepHunk', f, f.hunks[0]), cmd('keepHunk', f, f.hunks[0]), cmd('undoHunk', f, f.hunks[1])]);
+  log(`    three quick clicks took ${Date.now() - start} ms`);
+  assert.equal(read(), text({ 3: edited[3], 10: again[10], 27: edited[27] }));
+  assert.equal(review.files.get('app.js').hunks.length, 1);
+  assert.equal(vscode.window.activeTextEditor.selection.active.line, 26, 'cursor is on the next change');
+  assert.equal(diffs().length, 1);
+  assert.equal(review.activeReview().tab.input.original.toString(), tab.input.original.toString(), 'same diff, updated in place');
+  await until('before side updates in place', () => beforeDoc() && beforeDoc().getText().includes(edited[3]));
+  await cmd('keepHunk');
+  assert.equal(review.activeReview().file, 'new.js', 'moves on to the next file');
+  assert.equal(diffs().length, 1);
+  await cmd('undoAll');
+  assert.equal(review.files.size, 0);
+  assert.ok(!fs.existsSync(path.join(root, 'new.js')));
+  assert.equal(diffs().length, 0);
+  log('ok  quick clicks, in-place diff, next change and next file');
 }
 
 exports.run = async () => {

@@ -175,3 +175,29 @@ test('hook install keeps other settings and uninstall restores them', () => {
   hooks.uninstall();
   assert.deepEqual(JSON.parse(fs.readFileSync(hooks.settingsFile())), original);
 });
+
+test('fast status matches a full one after our own actions, and all actions can be undone', async () => {
+  hook('begin');
+  put('a.txt', lines([2, 'TWO'], [15, 'FIFTEEN'])); put('b.txt', 'new\n');
+  hook('end');
+  const same = async () => assert.deepEqual((await e.status({ fast: true })).files, (await e.status()).files);
+  const act = async (action) => { const f = (await e.status({ fast: true })).files[0]; await e.resolveHunk(action, f.path, f.a, f.b, (await e.hunks(f.a, f.b))[0]); };
+  await act('keep'); await same();
+  await act('undo'); await same();
+  const done = await e.resolveFiles('undo');
+  assert.equal(done.count, 1);
+  assert.equal((await e.status({ fast: true })).undoId, done.id);
+  await same();
+  assert.ok(!fs.existsSync(p('b.txt')));
+  await e.undo(); await same();
+  assert.equal(get('b.txt'), 'new\n');
+});
+
+test('a single change is refused if the file moved on since the last snapshot', async () => {
+  hook('begin'); put('a.txt', lines([2, 'TWO'])); hook('end');
+  const f = (await e.status()).files[0];
+  const h = (await e.hunks(f.a, f.b))[0];
+  put('a.txt', lines([2, 'TWO'], [9, 'newer']));
+  await assert.rejects(e.resolveHunk('undo', 'a.txt', f.a, f.b, h), /changed since/);
+  assert.equal(get('a.txt'), lines([2, 'TWO'], [9, 'newer']));
+});
